@@ -1,1 +1,1 @@
-# Zero external dependencies
+requests
