@@ -1,155 +1,198 @@
-"""每日教育跨界動態早報：抓新聞 → Gemini 摘要 → 推送到 LINE"""
+
+#!/usr/bin/env python3
+import email.utils
 import json
 import os
+import re
+import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
-from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 
-import requests
+TZ_TAIPEI = timezone(timedelta(hours=8))
 
-# (標籤, 搜尋條件, 標題必須包含的字, 最多幾則, 顏色)
-TAGS = [
-    ("AI教育", "AI 教育", None, 2, "#3B5BDB"),
-    ("108課綱", "108課綱", None, 1, "#0B7285"),
-    ("雙語教育", "雙語教育", None, 1, "#2B8A3E"),
-    ("台語", "台語 (教育 OR 學校 OR 課程 OR 認證)", None, 1, "#E67700"),
-    ("閩南語", "閩南語 (教育 OR 學校 OR 課程 OR 認證)", None, 1, "#862E9C"),
-    ("產學合作", "產學合作", None, 1, "#5F3DC4"),
-    ("翰林", "翰林 (出版 OR 教育 OR 教材 OR 課本)", "翰林", 1, "#C92A2A"),
-    ("康軒", "康軒", "康軒", 1, "#D9480F"),
-    ("南一", "南一 (書局 OR 出版 OR 教材 OR 課本)", "南一", 1, "#A61E4D"),
-    ("奇鼎", "奇鼎 (教育 OR 出版 OR 教材)", "奇鼎", 1, "#495057"),
+TOPICS = [
+    {"name": "社群網路 × 教育", "query": "(社群媒體 OR 社群平台 OR 兒少上網 OR 媒體素養 OR Threads OR TikTok) (教育 OR 校園 OR 青少年)"},
+    {"name": "出版社 × 教科書", "query": "(出版社 OR 教科書 OR 數位教材 OR 翰林 OR 康軒 OR 南一 OR 奇鼎) (教育 OR 課綱 OR AI)"},
+    {"name": "補習班 × 升學課綱", "query": "(補習班 OR 補教 OR 108課綱 OR 雙語教育 OR 台語 OR 閩南語) (教育 OR AI OR 政策)"},
+    {"name": "電子業 × 產學育才", "query": "(電子業 OR 半導體 OR 科技業 OR 產學合作 OR AI教育) (教育 OR 人才培育)"},
 ]
-MODEL = "gemini-flash-latest"
+
+GOOGLE_NEWS_RSS = "https://news.google.com/rss/search?q={query}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
 
 
-def fetch_news():
-    news, seen = [], set()
-    for tag, query, must, *_ in TAGS:
-        r = requests.get(
-            "https://news.google.com/rss/search",
-            params={"q": f"{query} when:1d", "hl": "zh-TW", "gl": "TW", "ceid": "TW:zh-Hant"},
-            timeout=30,
-        )
-        r.raise_for_status()
-        found = 0
-        for item in ET.fromstring(r.content).findall("./channel/item"):
-            title = item.findtext("title")
-            # 去掉「台南一中」這類誤判
-            plain = title.replace("台南一", "").replace("臺南一", "")
-            if title in seen or (must and must not in plain):
-                continue
-            seen.add(title)
-            news.append({"tag": tag, "title": title, "link": item.findtext("link")})
-            found += 1
-            if found == 8:
-                break
-        print(f"#{tag}：候選 {found} 則")
-    return news
-
-
-def summarize(news):
-    titles = "\n".join(f"{n}. [#{x['tag']}] {x['title']}" for n, x in enumerate(news, 1))
-    limits = "、".join(f"#{t[0]} 最多 {t[3]} 則" for t in TAGS)
-    prompt = (
-        "以下是今天的新聞標題，方括號是搜尋標籤。請依各標籤上限挑選教育工作者最該關注的新聞："
-        f"{limits}。排除與教育無關或與標籤不符的同名內容，重複事件只選一則，沒有合適的就不選。"
-        "用台灣繁體中文各寫一句 50 字以內的重點，只能根據標題，不可自行補充細節。\n"
-        '只回傳 JSON 陣列：[{"id": 編號, "summary": "重點"}]\n\n' + titles
+def fetch_topic_news(topic_name: str, query: str, max_items: int = 4) -> list[dict]:
+    url = GOOGLE_NEWS_RSS.format(query=urllib.parse.quote(query))
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"},
     )
+    xml_bytes = None
     for attempt in range(3):
-        r = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
-            headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json"},
-            },
-            timeout=120,
-        )
-        if r.status_code not in (429, 500, 503) or attempt == 2:
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                xml_bytes = resp.read()
             break
-        time.sleep(30)
-    print("Gemini 回應狀態：", r.status_code)
-    if not r.ok:
-        print(r.text)
-    r.raise_for_status()
-    parts = r.json()["candidates"][0]["content"]["parts"]
-    return json.loads("".join(p.get("text", "") for p in parts))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < 2:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise
+
+    root = ET.fromstring(xml_bytes)
+    cutoff = datetime.now(TZ_TAIPEI) - timedelta(days=7)
+    items, seen = [], set()
+
+    for item in root.findall("./channel/item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        pub_raw = (item.findtext("pubDate") or "").strip()
+        if not title or not link:
+            continue
+
+        norm = re.sub(r"\s*-\s*[^-]+$", "", title).strip()
+        if norm in seen:
+            continue
+        seen.add(norm)
+
+        pub_dt = None
+        if pub_raw:
+            try:
+                pub_dt = email.utils.parsedate_to_datetime(pub_raw).astimezone(TZ_TAIPEI)
+            except Exception:
+                pass
+        if pub_dt and pub_dt < cutoff:
+            continue
+
+        items.append({
+            "topic": topic_name,
+            "title": title,
+            "pub_date": pub_dt.strftime("%m/%d %H:%M") if pub_dt else "近期",
+            "sort_ts": pub_dt.timestamp() if pub_dt else 0,
+            "link": link,
+        })
+
+    items.sort(key=lambda x: x["sort_ts"], reverse=True)
+    return items[:max_items]
 
 
-def text(value, **style):
-    return {"type": "text", "text": value, "wrap": True, **style}
+def collect_all_news() -> dict[str, list[dict]]:
+    grouped = {}
+    for idx, t in enumerate(TOPICS):
+        if idx > 0:
+            time.sleep(1.5)
+        try:
+            grouped[t["name"]] = fetch_topic_news(t["name"], t["query"], max_items=4)
+        except Exception as exc:
+            print(f"[WARN] 抓取 {t['name']} 失敗: {exc}", file=sys.stderr)
+            grouped[t["name"]] = []
+    return grouped
 
 
-def bubble(item, summary, color):
-    url = item["link"]
-    if len(url) > 1000:  # LINE 按鈕網址上限 1000 字
-        url = "https://news.google.com/search?q=" + quote(item["title"][:60])
-    return {
-        "type": "bubble",
-        "header": {
-            "type": "box", "layout": "vertical", "backgroundColor": color,
-            "contents": [text(f"#{item['tag']}", color="#FFFFFF", weight="bold", size="lg")],
-        },
-        "body": {
-            "type": "box", "layout": "vertical", "spacing": "md",
-            "contents": [
-                text(summary, weight="bold", size="md"),
-                text(item["title"], size="xs", color="#868E96", maxLines=3),
-            ],
-        },
-        "footer": {
-            "type": "box", "layout": "vertical",
-            "contents": [{
-                "type": "button", "style": "primary", "color": color,
-                "action": {"type": "uri", "label": "閱讀全文", "uri": url},
-            }],
+def build_fallback_message(grouped: dict[str, list[dict]], today_str: str) -> str:
+    lines = [f"📰 【教育跨界動態早報】{today_str}", "（以下為今日精選頭條清單）", ""]
+    for topic_name, items in grouped.items():
+        lines.append(f"▸ {topic_name}")
+        if not items:
+            lines.append("• 今日尚無相關新頭條")
+        else:
+            for it in items[:2]:
+                lines.append(f"• {it['title']} ({it['pub_date']})")
+                lines.append(f"  {it['link']}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def summarize_with_gemini(grouped: dict[str, list[dict]], today_str: str, api_key: str) -> str:
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+    news_lines = []
+    for topic_name, items in grouped.items():
+        news_lines.append(f"## {topic_name}")
+        for idx, it in enumerate(items[:3], 1):
+            news_lines.append(f"{idx}. {it['title']} ({it['pub_date']}) | {it['link']}")
+
+    prompt = f"""請將以下 {today_str} 的新聞整理成適合 LINE 手機閱讀的繁體中文「每日教育動態早報」。
+規則：
+1. 依四大分類各挑 1~2 則最重點新聞，格式：
+   • 【精簡標題】
+     重點：1句話說明內容與對教育現場的影響。
+     連結：原網址
+2. 結尾加 1 句「💡 今日觀察」。
+3. 總字數 1,000 字內，勿使用 ** 粗體符號。
+
+素材：
+{chr(10).join(news_lines)}"""
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.3,
+            "maxOutputTokens": 1500,
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
 
-
-def build_message(news, picks):
-    chosen = {}
-    for p in picks:
-        index = int(p["id"]) - 1
-        if 0 <= index < len(news):
-            chosen.setdefault(news[index]["tag"], []).append((news[index], p["summary"]))
-    bubbles = [
-        bubble(item, summary, color)
-        for tag, _, _, limit, color in TAGS
-        for item, summary in chosen.get(tag, [])[:limit]
-    ]
-    if not bubbles:
-        return {"type": "text", "text": "📰 今天沒有符合標籤的新聞。"}
-    today = datetime.now(timezone(timedelta(hours=8))).strftime("%Y/%m/%d")
-    return {
-        "type": "flex",
-        "altText": f"每日教育跨界動態早報 {today}（{len(bubbles[:12])} 則）",
-        "contents": {"type": "carousel", "contents": bubbles[:12]},
-    }
-
-
-def push_line(message):
-    r = requests.post(
-        "https://api.line.me/v2/bot/message/push",
-        headers={"Authorization": f"Bearer {os.environ['LINE_CHANNEL_ACCESS_TOKEN'].strip()}"},
-        json={
-            "to": os.environ["LINE_USER_ID"].strip(),
-            "messages": [message],
-        },
-        timeout=30,
+    req_url = f"{endpoint}?{urllib.parse.urlencode({'key': api_key})}"
+    req = urllib.request.Request(
+        req_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
     )
-    print("LINE 回應：", r.status_code, r.text)
-    r.raise_for_status()
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    parts = data["candidates"][0]["content"]["parts"]
+    text = "".join(p.get("text", "") for p in parts).strip()
+    return f"📰 【每日教育跨界動態早報】{today_str}\n\n" + text
 
 
-def main():
-    news = fetch_news()
-    picks = summarize(news) if news else []
-    push_line(build_message(news, picks))
+def push_to_line(text: str, channel_token: str, user_id: str) -> None:
+    chunks = [text[i:i + 4500] for i in range(0, len(text), 4500)][:5]
+    messages = [{"type": "text", "text": c} for c in chunks]
+    req = urllib.request.Request(
+        "https://api.line.me/v2/bot/message/push",
+        data=json.dumps({"to": user_id, "messages": messages}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {channel_token}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"LINE API 錯誤 {resp.status}")
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"LINE API 錯誤 {exc.code}: {exc.read().decode('utf-8', 'replace')}") from exc
+
+
+def main() -> int:
+    today_str = datetime.now(TZ_TAIPEI).strftime("%Y/%m/%d (%a)")
+    grouped = collect_all_news()
+
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if gemini_key:
+        try:
+            message = summarize_with_gemini(grouped, today_str, gemini_key)
+        except Exception as exc:
+            print(f"[WARN] Gemini 摘要失敗，改用備援清單: {exc}", file=sys.stderr)
+            message = build_fallback_message(grouped, today_str)
+    else:
+        message = build_fallback_message(grouped, today_str)
+
+    line_token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+    line_user_id = os.getenv("LINE_USER_ID", "").strip()
+    if not line_token or not line_user_id:
+        print("[ERROR] 缺少 LINE_CHANNEL_ACCESS_TOKEN 或 LINE_USER_ID", file=sys.stderr)
+        return 1
+
+    push_to_line(message, line_token, line_user_id)
+    print(f"[OK] 已成功推播 {today_str} 早報至 LINE")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
